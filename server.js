@@ -14,7 +14,42 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
+
+// Call passes: Porchbook signs a short pass for each signed-in member (account handle, shown name, expiry).
+// This server checks it with Porchbook's public key, so only real members can join, each as themselves.
+const PORCHBOOK = (process.env.PORCHBOOK_URL || "https://porchbook.vercel.app").replace(/\/+$/, "");
+let passKey = null;
+let passKeyAt = 0;
+async function publicKey() {
+  if (passKey && Date.now() - passKeyAt < 3600_000) return passKey;
+  try {
+    const res = await fetch(`${PORCHBOOK}/api/call-key`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`key ${res.status}`);
+    passKey = crypto.createPublicKey(await res.text());
+    passKeyAt = Date.now();
+  } catch (error) {
+    console.error("[pass] couldn't fetch Porchbook's key:", error.message);
+    if (!passKey) return null; // keep using the last good key if Porchbook is briefly away
+  }
+  return passKey;
+}
+async function readPass(pass) {
+  if (typeof pass !== "string" || pass.length > 2000) return null;
+  const [body, sig] = pass.split(".");
+  if (!body || !sig) return null;
+  const key = await publicKey();
+  if (!key) return null;
+  try {
+    if (!crypto.verify(null, Buffer.from(body), key, Buffer.from(sig, "base64url"))) return null;
+    const p = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (typeof p.h !== "string" || p.h.length < 2 || !(Number(p.e) > Date.now())) return null;
+    return { h: p.h.slice(0, 30).toLowerCase(), l: typeof p.l === "string" ? p.l.slice(0, 60) : "" };
+  } catch {
+    return null;
+  }
+}
 
 const PORT = process.env.PORT || 8080;
 // porchbook.vercel.app is always allowed: it is the live Porchbook site.
@@ -69,13 +104,6 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  if (req.url === "/demo") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<body style="background:#000;color:#fff;font-family:system-ui;padding:24px">
-<h2>Porchbook calls test page</h2><p>Open this page in two tabs or two phones and call each other.</p>
-<script src="/porchbook-calls.js"></script></body>`);
-  }
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("Porchbook call server is running");
 });
@@ -104,15 +132,16 @@ function describe(req) {
   return `${device} | ${browser} | ${net} | ${origin}`;
 }
 
-function handleMessage(ws, msg) {
+async function handleMessage(ws, msg) {
     if (msg.type === "register") {
       if (ws.replaced) return;
-      const name = String(msg.name || msg.userId || "").trim().replace(/\s+/g, " ").slice(0, 30);
-      if (name.length < 2) { ws.send(JSON.stringify({ type: "register-error", reason: "Name too short" })); return; }
-      const id = name.toLowerCase();
-      // Porchbook joins with its account id as the handle and sends the
-      // member's real name as a label to show on other screens.
-      const shown = String(msg.label || "").trim().replace(/\s+/g, " ").slice(0, 60) || name;
+      // Only a signed pass from Porchbook gets in, and only as the account it names.
+      const pass = await readPass(msg.pass);
+      if (!pass) { ws.send(JSON.stringify({ type: "register-error", reason: "Sign in to Porchbook to use calls" })); return; }
+      if (ws.replaced || ws.readyState !== ws.OPEN) return;
+      const name = pass.h;
+      const id = name;
+      const shown = pass.l.trim().replace(/\s+/g, " ") || String(msg.label || "").trim().replace(/\s+/g, " ").slice(0, 60) || name;
       const existing = users.get(id);
       const short = id.slice(0, 6) + "…";
       if (existing && existing !== ws && existing.readyState === existing.OPEN) {
@@ -127,8 +156,6 @@ function handleMessage(ws, msg) {
       } else {
         console.log(`[line] ${short} joined from: ${ws.about}`);
       }
-      // NOTE: Porchbook has no accounts yet, so names are first-come. When you add
-      // login, check the member's login token here instead.
       if (ws.userId && ws.userId !== id) users.delete(ws.userId);
       ws.userId = id;
       ws.displayName = shown;
@@ -214,7 +241,7 @@ async function handleRelay(req, res) {
   };
   if (body.op === "register") {
     const client = makeRelayClient(String(body.about || "relay").slice(0, 160));
-    handleMessage(client, { type: "register", name: body.name, label: body.label });
+    await handleMessage(client, { type: "register", name: body.name, label: body.label, pass: body.pass });
     const messages = client.queue.splice(0);
     return reply({ session: client.session, messages });
   }
@@ -227,7 +254,7 @@ async function handleRelay(req, res) {
   client.lastSeen = Date.now();
   if (body.op === "send" && body.message && typeof body.message === "object") {
     const list = Array.isArray(body.message) ? body.message : [body.message];
-    for (const m of list.slice(0, 50)) if (m && typeof m === "object") handleMessage(client, m);
+    for (const m of list.slice(0, 50)) if (m && typeof m === "object") await handleMessage(client, m);
   }
   if (body.op === "leave") {
     client.close();
@@ -253,7 +280,7 @@ wss.on("connection", (ws, req) => {
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
-    handleMessage(ws, msg);
+    handleMessage(ws, msg).catch((error) => console.error("[line] message failed:", error.message));
   });
 
   ws.on("close", () => dropClient(ws));
